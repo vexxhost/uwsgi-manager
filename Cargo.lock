@@ -980,6 +980,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "uwsgi-metrics"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uwsgi-stats-client",
+ "uwsgi-stats-protocol",
+]
+
+[[package]]
 name = "uwsgi-shutdown-manager"
 version = "0.1.0"
 dependencies = [
@@ -1024,6 +1035,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uwsgi-drain",
+ "uwsgi-metrics",
  "uwsgi-stats-client",
 ]
 

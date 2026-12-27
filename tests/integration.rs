@@ -452,3 +452,264 @@ async fn drain_mode_waits_for_quiet_and_creates_readiness_file() {
     );
     let _ = std::fs::remove_file(&disable_file);
 }
+
+fn parse_prometheus_samples(body: &str) -> std::collections::HashMap<String, f64> {
+    let mut help_seen = std::collections::HashSet::new();
+    let mut type_seen = std::collections::HashSet::new();
+    let mut samples = std::collections::HashMap::new();
+
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("# HELP ") {
+            let name = rest.split_whitespace().next().unwrap();
+            help_seen.insert(name.to_owned());
+        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+            let mut parts = rest.split_whitespace();
+            let name = parts.next().unwrap();
+            let kind = parts.next().unwrap();
+            assert!(
+                kind == "gauge" || kind == "counter",
+                "unexpected metric type {kind} for {name}"
+            );
+            type_seen.insert(name.to_owned());
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let mut parts = line.split_whitespace();
+            let name = parts.next().unwrap();
+            let raw_value = parts.next().unwrap();
+            let value: f64 = raw_value
+                .parse()
+                .unwrap_or_else(|e| panic!("invalid float {raw_value:?} for {name}: {e}"));
+            assert!(value.is_finite(), "non-finite value for {name}");
+            assert!(help_seen.contains(name), "missing # HELP for {name}");
+            assert!(type_seen.contains(name), "missing # TYPE for {name}");
+            samples.insert(name.to_owned(), value);
+        }
+    }
+
+    samples
+}
+
+async fn spawn_mock_stats_server(
+    busy_flag: Arc<AtomicBool>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stats_addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else {
+                break;
+            };
+            let is_busy = busy_flag.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = conn.read(&mut buf).await;
+                let status = if is_busy { "busy" } else { "idle" };
+                let queue = if is_busy { 2 } else { 0 };
+                let body = format!(
+                    r#"{{"version":"2.0.31","listen_queue":{queue},"listen_queue_errors":4,"sockets":[{{"name":"0.0.0.0:8774","queue":{queue}}}],"workers":[{{"id":1,"pid":10,"status":"{status}","requests":10}},{{"id":2,"pid":11,"status":"idle","requests":15}}]}}"#
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = conn.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (stats_addr, handle)
+}
+
+#[tokio::test]
+async fn run_mode_exposes_prometheus_metrics_and_flips_draining_on_sigterm() {
+    let busy_flag = Arc::new(AtomicBool::new(true));
+    let (stats_addr, stats_server) = spawn_mock_stats_server(Arc::clone(&busy_flag)).await;
+    let metrics_port = free_port();
+    let ready_file = temp_path("metrics-ready");
+    let sig_file = temp_path("metrics-sig");
+
+    let child_script = format!(
+        "trap 'echo SIGTERM >> {}; exit 0' TERM; echo ready > {}; while true; do sleep 0.05; done",
+        sig_file.display(),
+        ready_file.display()
+    );
+
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--stats",
+            &format!("http://{stats_addr}"),
+            "--metrics-addr",
+            &format!("127.0.0.1:{metrics_port}"),
+            "--quiet",
+            "400ms",
+            "--max-drain",
+            "5s",
+            "--poll-interval",
+            "100ms",
+            "--",
+            "sh",
+            "-c",
+            &child_script,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    wait_for_file(&ready_file, Duration::from_secs(5)).await;
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
+
+    let resp = http.get(&metrics_url).send().await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    let body = resp.text().await.unwrap();
+    assert!(body.ends_with('\n'));
+    let samples = parse_prometheus_samples(&body);
+    assert_eq!(samples.get("uwsgi_workers_total"), Some(&2.0));
+    assert_eq!(samples.get("uwsgi_workers_busy"), Some(&1.0));
+    assert_eq!(samples.get("uwsgi_workers_idle"), Some(&1.0));
+    assert_eq!(samples.get("uwsgi_worker_utilization_ratio"), Some(&0.5));
+    assert_eq!(samples.get("uwsgi_listen_queue"), Some(&2.0));
+    assert_eq!(samples.get("uwsgi_listen_queue_errors_total"), Some(&4.0));
+    assert_eq!(samples.get("uwsgi_requests_total"), Some(&25.0));
+    assert_eq!(samples.get("uwsgi_draining"), Some(&0.0));
+    assert_eq!(samples.get("uwsgi_stats_scrape_success"), Some(&1.0));
+    assert_eq!(samples.get("uwsgi_stats_scrape_errors_total"), Some(&0.0));
+
+    // Trigger SIGTERM while worker is still busy so draining stays active.
+    signal::kill(child_pid(&child), Signal::SIGTERM).unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let draining_body = http
+        .get(&metrics_url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let draining_samples = parse_prometheus_samples(&draining_body);
+    assert_eq!(draining_samples.get("uwsgi_draining"), Some(&1.0));
+    assert_eq!(
+        draining_samples.get("uwsgi_stats_scrape_success"),
+        Some(&1.0)
+    );
+
+    // Release worker so drain completes cleanly.
+    busy_flag.store(false, Ordering::Relaxed);
+    let status = child.wait().await.unwrap();
+    stats_server.abort();
+
+    assert!(status.success(), "expected exit 0, got {status}");
+    assert_eq!(
+        std::fs::read_to_string(&sig_file).unwrap().trim(),
+        "SIGTERM"
+    );
+
+    let _ = std::fs::remove_file(&ready_file);
+    let _ = std::fs::remove_file(&sig_file);
+}
+
+#[tokio::test]
+async fn run_mode_drain_completes_when_stats_socket_stalls_and_metrics_scraped() {
+    let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stats_addr = listener.local_addr().unwrap();
+    let metrics_port = free_port();
+    let ready_file = temp_path("stall-ready");
+
+    // Accept every connection and stall without sending any response bytes.
+    let stalled_server = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        while let Ok((conn, _)) = listener.accept().await {
+            conns.push(conn);
+        }
+    });
+
+    let child_script = format!(
+        "trap 'exit 0' TERM; echo ready > {}; while true; do sleep 0.05; done",
+        ready_file.display()
+    );
+
+    let mut child = Command::new(BIN)
+        .env(
+            "UWSGI_SHUTDOWN_MANAGER_METRICS_ADDR",
+            format!("127.0.0.1:{metrics_port}"),
+        )
+        .args([
+            "run",
+            "--stats",
+            &format!("http://{stats_addr}"),
+            "--stats-timeout",
+            "150ms",
+            "--quiet",
+            "300ms",
+            "--max-drain",
+            "900ms",
+            "--poll-interval",
+            "100ms",
+            "--",
+            "sh",
+            "-c",
+            &child_script,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    wait_for_file(&ready_file, Duration::from_secs(5)).await;
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
+
+    let term_sent = Instant::now();
+    signal::kill(child_pid(&child), Signal::SIGTERM).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let body = http
+        .get(&metrics_url)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let samples = parse_prometheus_samples(&body);
+    assert_eq!(samples.get("uwsgi_draining"), Some(&1.0));
+    assert_eq!(samples.get("uwsgi_stats_scrape_success"), Some(&0.0));
+    assert!(
+        samples
+            .get("uwsgi_stats_scrape_errors_total")
+            .is_some_and(|&v| v >= 1.0),
+        "expected at least one recorded scrape error"
+    );
+    assert!(
+        !samples.contains_key("uwsgi_worker_utilization_ratio"),
+        "stale utilization gauge must be omitted on scrape failure"
+    );
+
+    let status = child.wait().await.unwrap();
+    let elapsed = term_sent.elapsed();
+    stalled_server.abort();
+
+    assert!(status.success(), "expected exit 0, got {status}");
+    assert!(
+        elapsed >= Duration::from_millis(800) && elapsed < Duration::from_secs(3),
+        "expected drain to finish at max_drain (~900ms) despite stalled stats socket (got {elapsed:?})"
+    );
+    let _ = std::fs::remove_file(&ready_file);
+}

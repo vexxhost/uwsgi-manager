@@ -6,6 +6,7 @@ members = [
     "crates/uwsgi-stats-client",
     "crates/uwsgi-drain",
     "crates/uwsgi-supervisor",
+    "crates/uwsgi-metrics",
 ]
 
 [workspace.package]
@@ -24,7 +25,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 url = "2.5"
@@ -32,6 +33,7 @@ uwsgi-stats-protocol = { path = "crates/uwsgi-stats-protocol" }
 uwsgi-stats-client = { path = "crates/uwsgi-stats-client" }
 uwsgi-drain = { path = "crates/uwsgi-drain" }
 uwsgi-supervisor = { path = "crates/uwsgi-supervisor" }
+uwsgi-metrics = { path = "crates/uwsgi-metrics" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
