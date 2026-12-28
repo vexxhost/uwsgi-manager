@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -37,6 +38,11 @@ enum Commands {
     Run {
         #[command(flatten)]
         common: DrainArgs,
+
+        /// Optional address to expose a Prometheus `/metrics` endpoint (e.g. `0.0.0.0:9102`).
+        /// Disabled by default when unset.
+        #[arg(long, env = "UWSGI_SHUTDOWN_MANAGER_METRICS_ADDR")]
+        metrics_addr: Option<SocketAddr>,
 
         /// uWSGI command and arguments to run (pass after `--`).
         #[arg(required = true, last = true)]
@@ -130,14 +136,16 @@ async fn main() -> ExitCode {
     match cli.command {
         Commands::Run {
             common,
+            metrics_addr,
             child_command,
         } => {
-            let cfg = SupervisorConfig::new(
+            let mut cfg = SupervisorConfig::new(
                 child_command,
                 common.stats.clone(),
                 common.stats_timeout,
                 common.to_drain_config(),
             );
+            cfg.metrics_addr = metrics_addr;
             match run(&cfg).await {
                 Ok(outcome) => exit_code_from_i32(outcome.exit_code),
                 Err(err) => {

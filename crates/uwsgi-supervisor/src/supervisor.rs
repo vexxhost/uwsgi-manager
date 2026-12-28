@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ffi::OsString;
+use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::time::Duration;
@@ -14,6 +15,7 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{signal as unix_signal, Signal as UnixSignal, SignalKind};
 use tracing::{debug, info};
 use uwsgi_drain::{drain, DrainConfig, Outcome as DrainOutcome};
+use uwsgi_metrics::Server as MetricsServer;
 use uwsgi_stats_client::{Client, Endpoint};
 
 /// Errors produced by [`run`].
@@ -25,6 +27,8 @@ pub enum Error {
     InvalidDrainConfig(#[from] uwsgi_drain::ConfigError),
     #[error("failed to initialize stats client: {0}")]
     StatsClient(#[from] uwsgi_stats_client::Error),
+    #[error("failed to start metrics server: {0}")]
+    MetricsServer(#[from] uwsgi_metrics::Error),
     #[error("drain failed: {0}")]
     Drain(#[from] uwsgi_drain::Error),
     #[error("failed to register Unix signal handler: {0}")]
@@ -54,6 +58,8 @@ pub struct Config {
     pub drain: DrainConfig,
     /// Signal delivered to the child once drain finishes (defaults to `SIGTERM`).
     pub shutdown_signal: Signal,
+    /// Optional address for the Prometheus `/metrics` HTTP endpoint (disabled when `None`).
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 impl Config {
@@ -71,6 +77,7 @@ impl Config {
             stats_timeout,
             drain,
             shutdown_signal: Signal::SIGTERM,
+            metrics_addr: None,
         }
     }
 }
@@ -147,13 +154,24 @@ pub async fn run(config: &Config) -> Result<ExitOutcome, Error> {
     let mut stats_client = Client::new(config.stats_endpoint.clone(), config.stats_timeout)?;
     let mut signals = SignalSet::register()?;
 
-    let mut child = Command::new(program)
+    let metrics_server = match config.metrics_addr {
+        Some(addr) => Some(MetricsServer::start(addr, stats_client.clone()).await?),
+        None => None,
+    };
+
+    let mut child = match Command::new(program)
         .args(args)
         .spawn()
         .map_err(|source| Error::Spawn {
             program: program.clone(),
             source,
-        })?;
+        }) {
+        Ok(child) => child,
+        Err(err) => {
+            shutdown_metrics(metrics_server).await;
+            return Err(err);
+        }
+    };
 
     let raw_pid = child.id().ok_or(Error::InvalidPid { pid: 0 })?;
     let pid_i32 = i32::try_from(raw_pid).map_err(|_| Error::InvalidPid { pid: raw_pid })?;
@@ -177,6 +195,7 @@ pub async fn run(config: &Config) -> Result<ExitOutcome, Error> {
                 }
                 let outcome = ExitOutcome::from_status(status, None);
                 info!(exit_code = outcome.exit_code, "supervised process exited before termination signal");
+                shutdown_metrics(metrics_server).await;
                 return Ok(outcome);
             }
             event = signals.next_event() => match event {
@@ -192,7 +211,11 @@ pub async fn run(config: &Config) -> Result<ExitOutcome, Error> {
         }
     };
 
-    drain_and_shutdown(
+    if let Some(server) = &metrics_server {
+        server.set_draining(true);
+    }
+
+    let result = drain_and_shutdown(
         config,
         &mut child,
         child_pid,
@@ -201,7 +224,15 @@ pub async fn run(config: &Config) -> Result<ExitOutcome, Error> {
         &mut stats_client,
         trigger,
     )
-    .await
+    .await;
+    shutdown_metrics(metrics_server).await;
+    result
+}
+
+async fn shutdown_metrics(server: Option<MetricsServer>) {
+    if let Some(server) = server {
+        server.shutdown().await;
+    }
 }
 
 async fn drain_and_shutdown(

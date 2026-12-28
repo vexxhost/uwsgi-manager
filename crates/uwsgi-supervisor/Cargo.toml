@@ -14,6 +14,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uwsgi-drain = { workspace = true }
+uwsgi-metrics = { workspace = true }
 uwsgi-stats-client = { workspace = true }
 
 [lints]

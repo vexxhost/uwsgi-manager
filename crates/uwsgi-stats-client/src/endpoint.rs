@@ -130,6 +130,15 @@ mod tests {
             "tcp://127.0.0.1:1717".parse::<Endpoint>().unwrap(),
             Endpoint::Tcp("127.0.0.1:1717".into())
         );
+        let ipv6: Endpoint = "tcp://[::1]:1717".parse().unwrap();
+        assert_eq!(ipv6, Endpoint::Tcp("[::1]:1717".into()));
+        assert_eq!(ipv6.to_string(), "tcp://[::1]:1717");
+        assert_eq!(
+            "unix:///run/uwsgi/stats socket.sock"
+                .parse::<Endpoint>()
+                .unwrap(),
+            Endpoint::Unix(PathBuf::from("/run/uwsgi/stats socket.sock"))
+        );
         assert_eq!(
             "unix:///run/uwsgi/stats.sock".parse::<Endpoint>().unwrap(),
             Endpoint::Unix(PathBuf::from("/run/uwsgi/stats.sock"))
@@ -152,11 +161,19 @@ mod tests {
             Err(ParseError::MissingHostOrPort { .. })
         ));
         assert!(matches!(
+            "tcp://127.0.0.1:0".parse::<Endpoint>(),
+            Err(ParseError::MissingHostOrPort { .. })
+        ));
+        assert!(matches!(
             "127.0.0.1".parse::<Endpoint>(),
             Err(ParseError::MissingHostOrPort { .. })
         ));
         assert_eq!(
             "unix://".parse::<Endpoint>(),
+            Err(ParseError::EmptyUnixPath)
+        );
+        assert_eq!(
+            "unix://   ".parse::<Endpoint>(),
             Err(ParseError::EmptyUnixPath)
         );
     }

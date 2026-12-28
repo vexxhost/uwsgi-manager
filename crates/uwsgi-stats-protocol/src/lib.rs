@@ -62,6 +62,12 @@ impl Worker {
     pub fn is_busy(&self) -> bool {
         self.status == "busy" || self.cores.iter().any(|core| core.in_request != 0)
     }
+
+    /// Returns `true` if this worker is idle and ready to accept requests.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.status == "idle" && !self.is_busy()
+    }
 }
 
 impl Snapshot {
@@ -89,6 +95,29 @@ impl Snapshot {
             .iter()
             .filter(|worker| worker.is_busy())
             .count()
+    }
+
+    /// Number of workers currently idle and ready to serve requests.
+    #[must_use]
+    pub fn idle_workers(&self) -> usize {
+        self.workers
+            .iter()
+            .filter(|worker| worker.is_idle())
+            .count()
+    }
+
+    /// Ratio of busy workers to total reported workers in `[0.0, 1.0]`.
+    ///
+    /// Returns `0.0` when no workers are reported.
+    #[must_use]
+    pub fn worker_utilization_ratio(&self) -> f64 {
+        let total = self.workers.len();
+        if total == 0 {
+            return 0.0;
+        }
+        let busy = u32::try_from(self.busy_workers()).unwrap_or(u32::MAX);
+        let total = u32::try_from(total).unwrap_or(u32::MAX);
+        (f64::from(busy) / f64::from(total)).clamp(0.0, 1.0)
     }
 
     /// Maximum queued connection count across the global listen queue and all sockets.
@@ -132,6 +161,8 @@ mod tests {
         assert_eq!(snap.version, "2.0.31");
         assert_eq!(snap.total_requests(), 2000);
         assert_eq!(snap.busy_workers(), 0);
+        assert_eq!(snap.idle_workers(), 2);
+        assert!((snap.worker_utilization_ratio() - 0.0).abs() < f64::EPSILON);
         assert_eq!(snap.pending_queue(), 0);
         assert!(snap.is_idle());
     }
@@ -147,6 +178,8 @@ mod tests {
         }"#;
         let snap = Snapshot::from_json_slice(raw).unwrap();
         assert_eq!(snap.busy_workers(), 2);
+        assert_eq!(snap.idle_workers(), 0);
+        assert!((snap.worker_utilization_ratio() - 1.0).abs() < f64::EPSILON);
         assert!(!snap.is_idle());
     }
 
@@ -160,6 +193,64 @@ mod tests {
         let snap = Snapshot::from_json_slice(raw).unwrap();
         assert_eq!(snap.pending_queue(), 3);
         assert!(!snap.is_idle());
+    }
+
+    #[test]
+    fn handles_zero_workers_and_partial_json() {
+        let snap = Snapshot::from_json_slice(b"{}").unwrap();
+        assert_eq!(snap.workers.len(), 0);
+        assert_eq!(snap.busy_workers(), 0);
+        assert_eq!(snap.idle_workers(), 0);
+        assert!((snap.worker_utilization_ratio() - 0.0).abs() < f64::EPSILON);
+        assert_eq!(snap.pending_queue(), 0);
+        assert_eq!(snap.total_requests(), 0);
+        assert!(snap.is_idle());
+    }
+
+    #[test]
+    fn classifies_all_uwsgi_worker_statuses() {
+        let raw = br#"{
+            "workers": [
+                {"id": 1, "status": "busy"},
+                {"id": 2, "status": "idle"},
+                {"id": 3, "status": "pause"},
+                {"id": 4, "status": "cheap"},
+                {"id": 5, "status": "sig"},
+                {"id": 6, "status": "idle", "cores": [{"id": 0, "in_request": 1}]}
+            ]
+        }"#;
+        let snap = Snapshot::from_json_slice(raw).unwrap();
+        assert_eq!(snap.workers.len(), 6);
+        assert_eq!(snap.busy_workers(), 2);
+        assert_eq!(snap.idle_workers(), 1);
+        assert!((snap.worker_utilization_ratio() - (2.0 / 6.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn handles_multiple_sockets_and_large_queue_counters() {
+        let raw = format!(
+            r#"{{
+                "listen_queue": 2,
+                "listen_queue_errors": {},
+                "sockets": [
+                    {{"name": "127.0.0.1:8774", "queue": 5}},
+                    {{"name": "[::1]:8775", "queue": {}}}
+                ],
+                "workers": [
+                    {{"id": 1, "status": "idle", "requests": {}}},
+                    {{"id": 2, "status": "busy", "requests": {}}}
+                ]
+            }}"#,
+            u64::from(u32::MAX) + 10,
+            u64::from(u32::MAX) + 50,
+            u64::MAX - 5,
+            100,
+        );
+        let snap = Snapshot::from_json_slice(raw.as_bytes()).unwrap();
+        assert_eq!(snap.pending_queue(), u64::from(u32::MAX) + 50);
+        assert_eq!(snap.listen_queue_errors, u64::from(u32::MAX) + 10);
+        assert_eq!(snap.total_requests(), u64::MAX);
+        assert!((snap.worker_utilization_ratio() - 0.5).abs() < f64::EPSILON);
     }
 
     #[test]
