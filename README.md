@@ -35,7 +35,7 @@ The main `uwsgi-manager` CLI lives at the repository root (`src/`, `tests/`), ba
 **From the multi-arch `FROM scratch` OCI image (`linux/amd64` + `linux/arm64`) inside a `Dockerfile`:**
 
 ```dockerfile
-COPY --from=ghcr.io/vexxhost/uwsgi-shutdown-manager:v0.3.0 \
+COPY --from=ghcr.io/vexxhost/uwsgi-manager:v0.3.0 \
   /uwsgi-manager /usr/local/bin/uwsgi-manager
 ```
 
@@ -44,7 +44,7 @@ COPY --from=ghcr.io/vexxhost/uwsgi-shutdown-manager:v0.3.0 \
 **Or download a static musl binary directly from GitHub Releases (`amd64` / `arm64`):**
 
 ```bash
-curl -fsSL https://github.com/vexxhost/uwsgi-shutdown-manager/releases/download/v0.3.0/uwsgi-manager-linux-amd64 \
+curl -fsSL https://github.com/vexxhost/uwsgi-manager/releases/download/v0.3.0/uwsgi-manager-linux-amd64 \
   -o /usr/local/bin/uwsgi-manager
 chmod +x /usr/local/bin/uwsgi-manager
 ```
