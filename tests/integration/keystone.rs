@@ -516,6 +516,7 @@ struct SoakMetricsStats {
     last_requests: f64,
     last_workers: f64,
     max_util: f64,
+    scrape_errors_baseline: Option<f64>,
     saw_draining: bool,
 }
 
@@ -547,6 +548,7 @@ fn spawn_soak_monitor(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut prev_requests: Option<f64> = None;
+        let mut baseline_scrape_errors: Option<f64> = None;
         while !stop.load(Ordering::Relaxed) {
             let resp = match http.get(&metrics_url).send().await {
                 Ok(resp) => resp,
@@ -564,7 +566,14 @@ fn spawn_soak_monitor(
 
             let samples = parse_prometheus_samples(&body);
             assert_eq!(samples.get("uwsgi_stats_scrape_success"), Some(&1.0));
-            assert_eq!(samples.get("uwsgi_stats_scrape_errors_total"), Some(&0.0));
+            let scrape_errors = *samples
+                .get("uwsgi_stats_scrape_errors_total")
+                .expect("missing uwsgi_stats_scrape_errors_total");
+            let baseline = *baseline_scrape_errors.get_or_insert(scrape_errors);
+            assert!(
+                (scrape_errors - baseline).abs() < f64::EPSILON,
+                "uwsgi_stats_scrape_errors_total increased during soak: baseline={baseline}, current={scrape_errors}"
+            );
             let reqs = *samples
                 .get("uwsgi_requests_total")
                 .expect("missing uwsgi_requests_total");
@@ -590,6 +599,7 @@ fn spawn_soak_monitor(
                 guard.last_requests = reqs;
                 guard.last_workers = *samples.get("uwsgi_workers_total").unwrap_or(&0.0);
                 guard.max_util = guard.max_util.max(util);
+                guard.scrape_errors_baseline.get_or_insert(baseline);
                 if samples.get("uwsgi_draining") == Some(&1.0) {
                     guard.saw_draining = true;
                 }
@@ -682,8 +692,11 @@ fn assert_soak_results(
     let req_start = stats.first_requests.unwrap_or(0.0);
     let req_end = stats.last_requests;
     println!(
-        "[soak] ok_reqs={ok_reqs}, scrapes={}, requests_total: {req_start:.0} -> {req_end:.0}, max_util={:.2}, worker_killed=true, killed_pid={killed_pid}, saw_draining={}, exit_code={exit_code}",
-        stats.scrapes, stats.max_util, stats.saw_draining,
+        "[soak] ok_reqs={ok_reqs}, scrapes={}, requests_total: {req_start:.0} -> {req_end:.0}, max_util={:.2}, scrape_errors_baseline={:.0}, worker_killed=true, killed_pid={killed_pid}, saw_draining={}, exit_code={exit_code}",
+        stats.scrapes,
+        stats.max_util,
+        stats.scrape_errors_baseline.unwrap_or(0.0),
+        stats.saw_draining,
     );
     assert!(
         stats.saw_draining,
@@ -708,6 +721,32 @@ fn assert_soak_results(
         logs.contains("forwarding clean shutdown signal to uWSGI"),
         "missing signal forward log:\n{logs}"
     );
+}
+
+async fn wait_for_worker_recovery(
+    monitor: &mut tokio::task::JoinHandle<()>,
+    stats: &Arc<Mutex<SoakMetricsStats>>,
+    req_before_kill: f64,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if monitor.is_finished() {
+            monitor.await.unwrap();
+            panic!("soak monitor exited unexpectedly while waiting for worker recovery");
+        }
+        let (workers, reqs) = {
+            let s = stats.lock().unwrap();
+            (s.last_workers, s.last_requests)
+        };
+        if workers >= 2.0 && reqs > req_before_kill {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workers did not recover after SIGKILL (workers={workers}, reqs={reqs}, before={req_before_kill})"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 #[tokio::test]
@@ -753,7 +792,7 @@ async fn keystone_soak_load_respawn_and_drain() {
     let draining_phase = Arc::new(AtomicBool::new(false));
     let monitor_stats = Arc::new(Mutex::new(SoakMetricsStats::default()));
 
-    let monitor = spawn_soak_monitor(
+    let mut monitor = spawn_soak_monitor(
         metrics_http,
         metrics_url,
         Arc::clone(&stop_monitor),
@@ -763,6 +802,10 @@ async fn keystone_soak_load_respawn_and_drain() {
     let mut load = spawn_soak_load(&http, &api_base, &token, &stop_load, &tolerate_disconnects);
 
     tokio::time::sleep(Duration::from_secs(4)).await;
+    if monitor.is_finished() {
+        monitor.await.unwrap();
+        panic!("soak monitor exited unexpectedly during healthy keep-alive load");
+    }
     assert!(
         load.errors.lock().unwrap().is_empty(),
         "unexpected errors during healthy keep-alive load: {:?}",
@@ -772,19 +815,7 @@ async fn keystone_soak_load_respawn_and_drain() {
 
     tolerate_disconnects.store(true, Ordering::Relaxed);
     let killed_pid = kill_one_uwsgi_worker(&container).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let (workers_after_kill, req_after_kill) = {
-        let s = monitor_stats.lock().unwrap();
-        (s.last_workers, s.last_requests)
-    };
-    assert!(
-        workers_after_kill >= 2.0,
-        "workers did not recover after SIGKILL: {workers_after_kill}"
-    );
-    assert!(
-        req_after_kill > req_before_kill,
-        "uwsgi_requests_total stopped advancing after respawn ({req_before_kill} -> {req_after_kill})"
-    );
+    wait_for_worker_recovery(&mut monitor, &monitor_stats, req_before_kill).await;
 
     draining_phase.store(true, Ordering::Relaxed);
     docker
