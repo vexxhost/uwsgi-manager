@@ -165,7 +165,7 @@ metrics_url = f"http://127.0.0.1:{metrics_port}/metrics"
 def fetch(url, method="GET", headers=None, data=None, timeout=5):
     req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.status, dict(resp.headers), resp.read().decode()
+        return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read().decode()
 
 def parse_openmetrics(body):
     assert body.endswith("# EOF\n"), f"missing # EOF terminator:\n{body}"
@@ -206,7 +206,7 @@ while True:
         raise SystemExit(f"container exited prematurely while starting ({mode})")
     time.sleep(0.5)
 
-ct = mheaders.get("Content-Type", "")
+ct = mheaders.get("content-type", "")
 assert ct.startswith("application/openmetrics-text; version=1.0.0"), f"unexpected Content-Type: {ct!r}"
 
 before_samples = parse_openmetrics(mbody)
