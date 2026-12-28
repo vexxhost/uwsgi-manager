@@ -24,7 +24,7 @@ The main `uwsgi-shutdown-manager` CLI lives at the repository root (`src/`, `tes
 - **`crates/uwsgi-stats-client`** — Async client over HTTP (`reqwest`), raw TCP (`tokio::net::TcpStream`), and Unix sockets (`tokio::net::UnixStream`).
 - **`crates/uwsgi-drain`** — Deterministic closed-loop async drain state machine and driver (`tokio::time`).
 - **`crates/uwsgi-supervisor`** — Async Unix PID-1 process supervisor (`tokio::process` + `tokio::signal::unix`): intercepts `SIGTERM`/`SIGINT`/`SIGQUIT`, absorbs duplicate termination signals during drain, reaps orphaned grandchildren, and delivers one clean `SIGTERM`.
-- **`crates/uwsgi-metrics`** — Opt-in, minimal HTTP/1.1 Prometheus `/metrics` exporter reusing `uwsgi-stats-client` and `uwsgi-stats-protocol` directly (zero web framework or metrics crate dependencies).
+- **`crates/uwsgi-metrics`** — Opt-in Prometheus / OpenMetrics `/metrics` exporter built on `prometheus-client` and `axum`, reusing `uwsgi-stats-client` and `uwsgi-stats-protocol` directly.
 
 ## Usage
 
@@ -67,7 +67,7 @@ spec:
 
 ### Prometheus `/metrics` Exporter (Optional)
 
-In `run` mode, pass `--metrics-addr <host:port>` (or set `UWSGI_SHUTDOWN_MANAGER_METRICS_ADDR`) to expose a Prometheus `/metrics` endpoint for autoscaling (`prometheus-adapter`, KEDA, or HPA). When unset, no listening socket or background task is created.
+In `run` mode, pass `--metrics-addr <host:port>` (or set `UWSGI_SHUTDOWN_MANAGER_METRICS_ADDR`) to expose an OpenMetrics / Prometheus `/metrics` endpoint (`application/openmetrics-text; version=1.0.0; charset=utf-8`) for autoscaling (`prometheus-adapter`, KEDA, or HPA). When unset, no listening socket or background task is created.
 
 Each scrape queries the configured uWSGI stats endpoint independently with `--stats-timeout`, so a slow or stalled stats socket never delays `SIGTERM` draining. When a scrape fails, live saturation gauges are omitted so autoscalers never act on stale capacity values, while previously observed monotonic counters remain exported.
 

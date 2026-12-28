@@ -2,11 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
+use prometheus_client::encoding::text::encode;
+use prometheus_client::metrics::counter::ConstCounter;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Registry;
 use uwsgi_stats_protocol::Snapshot;
+
+/// `OpenMetrics` text exposition `Content-Type` emitted by `prometheus-client`.
+pub const CONTENT_TYPE_OPENMETRICS: &str =
+    "application/openmetrics-text; version=1.0.0; charset=utf-8";
 
 #[derive(Debug, Clone, Copy)]
 struct WorkerBaseline {
@@ -66,7 +73,7 @@ impl CounterState {
     }
 }
 
-/// Shared runtime state backing the Prometheus `/metrics` exporter.
+/// Shared runtime state backing the Prometheus / `OpenMetrics` `/metrics` exporter.
 ///
 /// Locks are never held across `.await` boundaries, so slow or stalled uWSGI
 /// stats scrapes cannot block drain state updates or other readers.
@@ -95,7 +102,7 @@ impl MetricsState {
         self.draining.load(Ordering::Acquire)
     }
 
-    /// Record a successful stats scrape and render Prometheus exposition text.
+    /// Record a successful stats scrape and render `OpenMetrics` exposition text.
     #[must_use]
     pub fn record_success_and_render(&self, snapshot: &Snapshot) -> String {
         let (requests_total, listen_queue_errors_total) = {
@@ -117,7 +124,7 @@ impl MetricsState {
         )
     }
 
-    /// Record a failed stats scrape and render Prometheus exposition text.
+    /// Record a failed stats scrape and render `OpenMetrics` exposition text.
     ///
     /// Live saturation gauges are omitted when scraping fails so autoscalers
     /// never act on stale capacity values, while previously observed monotonic
@@ -151,7 +158,12 @@ impl MetricsState {
     }
 }
 
-/// Render uWSGI metrics in Prometheus text exposition format 0.0.4.
+/// Render uWSGI metrics in `OpenMetrics` text format using `prometheus-client`.
+///
+/// `prometheus-client` appends `_total` automatically when encoding counters,
+/// so counter descriptors are registered without the `_total` suffix to emit
+/// `uwsgi_listen_queue_errors_total`, `uwsgi_requests_total`, and
+/// `uwsgi_stats_scrape_errors_total`.
 #[must_use]
 pub fn render_prometheus(
     snapshot: Option<&Snapshot>,
@@ -161,105 +173,98 @@ pub fn render_prometheus(
     scrape_success: bool,
     scrape_errors_total: u64,
 ) -> String {
-    let mut out = String::with_capacity(1024);
+    let mut registry = Registry::default();
 
     if let Some(snap) = snapshot {
-        let total_workers = snap.workers.len();
-        let busy_workers = snap.busy_workers();
-        let idle_workers = snap.idle_workers();
         let utilization = snap.worker_utilization_ratio();
         let utilization = if utilization.is_finite() {
             utilization
         } else {
             0.0
         };
-        let listen_queue = snap.pending_queue();
 
-        write_u64_metric(
-            &mut out,
+        let workers_total = Gauge::<u64, AtomicU64>::default();
+        workers_total.set(u64::try_from(snap.workers.len()).unwrap_or(u64::MAX));
+        registry.register(
             "uwsgi_workers_total",
-            "Total number of reported uWSGI workers.",
-            "gauge",
-            u64::try_from(total_workers).unwrap_or(u64::MAX),
+            "Total number of reported uWSGI workers",
+            workers_total,
         );
-        write_u64_metric(
-            &mut out,
+
+        let workers_busy = Gauge::<u64, AtomicU64>::default();
+        workers_busy.set(u64::try_from(snap.busy_workers()).unwrap_or(u64::MAX));
+        registry.register(
             "uwsgi_workers_busy",
-            "Number of uWSGI workers currently serving a request.",
-            "gauge",
-            u64::try_from(busy_workers).unwrap_or(u64::MAX),
+            "Number of uWSGI workers currently serving a request",
+            workers_busy,
         );
-        write_u64_metric(
-            &mut out,
+
+        let workers_idle = Gauge::<u64, AtomicU64>::default();
+        workers_idle.set(u64::try_from(snap.idle_workers()).unwrap_or(u64::MAX));
+        registry.register(
             "uwsgi_workers_idle",
-            "Number of idle uWSGI workers available to accept requests.",
-            "gauge",
-            u64::try_from(idle_workers).unwrap_or(u64::MAX),
+            "Number of idle uWSGI workers available to accept requests",
+            workers_idle,
         );
-        let _ = writeln!(
-            out,
-            "# HELP uwsgi_worker_utilization_ratio Ratio of busy uWSGI workers to total reported workers (0 to 1)."
+
+        let util_gauge = Gauge::<f64, AtomicU64>::default();
+        util_gauge.set(utilization);
+        registry.register(
+            "uwsgi_worker_utilization_ratio",
+            "Ratio of busy uWSGI workers to total reported workers (0 to 1)",
+            util_gauge,
         );
-        let _ = writeln!(out, "# TYPE uwsgi_worker_utilization_ratio gauge");
-        let _ = writeln!(out, "uwsgi_worker_utilization_ratio {utilization}");
-        write_u64_metric(
-            &mut out,
+
+        let queue_gauge = Gauge::<u64, AtomicU64>::default();
+        queue_gauge.set(snap.pending_queue());
+        registry.register(
             "uwsgi_listen_queue",
-            "Maximum current listen queue depth across uWSGI sockets.",
-            "gauge",
-            listen_queue,
+            "Maximum current listen queue depth across uWSGI sockets",
+            queue_gauge,
         );
     }
 
     if let Some(errors) = listen_queue_errors_total {
-        write_u64_metric(
-            &mut out,
-            "uwsgi_listen_queue_errors_total",
-            "Monotonic total of uWSGI listen queue errors.",
-            "counter",
-            errors,
+        registry.register(
+            "uwsgi_listen_queue_errors",
+            "Monotonic total of uWSGI listen queue errors",
+            ConstCounter::new(errors),
         );
     }
 
     if let Some(requests) = requests_total {
-        write_u64_metric(
-            &mut out,
-            "uwsgi_requests_total",
-            "Monotonic total of requests served across uWSGI workers.",
-            "counter",
-            requests,
+        registry.register(
+            "uwsgi_requests",
+            "Monotonic total of requests served across uWSGI workers",
+            ConstCounter::new(requests),
         );
     }
 
-    write_u64_metric(
-        &mut out,
+    let draining_gauge = Gauge::<u64, AtomicU64>::default();
+    draining_gauge.set(u64::from(draining));
+    registry.register(
         "uwsgi_draining",
-        "Whether graceful shutdown draining is active (1 draining, 0 normal).",
-        "gauge",
-        u64::from(draining),
+        "Whether graceful shutdown draining is active (1 draining, 0 normal)",
+        draining_gauge,
     );
-    write_u64_metric(
-        &mut out,
+
+    let scrape_success_gauge = Gauge::<u64, AtomicU64>::default();
+    scrape_success_gauge.set(u64::from(scrape_success));
+    registry.register(
         "uwsgi_stats_scrape_success",
-        "Whether the most recent scrape of the uWSGI stats endpoint succeeded (1 success, 0 error).",
-        "gauge",
-        u64::from(scrape_success),
-    );
-    write_u64_metric(
-        &mut out,
-        "uwsgi_stats_scrape_errors_total",
-        "Total number of failed scrapes of the uWSGI stats endpoint.",
-        "counter",
-        scrape_errors_total,
+        "Whether the most recent scrape of the uWSGI stats endpoint succeeded (1 success, 0 error)",
+        scrape_success_gauge,
     );
 
+    registry.register(
+        "uwsgi_stats_scrape_errors",
+        "Total number of failed scrapes of the uWSGI stats endpoint",
+        ConstCounter::new(scrape_errors_total),
+    );
+
+    let mut out = String::with_capacity(1024);
+    let _ = encode(&mut out, &registry);
     out
-}
-
-fn write_u64_metric(out: &mut String, name: &str, help: &str, metric_type: &str, value: u64) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} {metric_type}");
-    let _ = writeln!(out, "{name} {value}");
 }
 
 #[cfg(test)]
@@ -287,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_all_metrics_with_valid_prometheus_format() {
+    fn renders_all_metrics_with_valid_openmetrics_format() {
         let state = MetricsState::new();
         let snap = sample_snapshot(
             vec![
@@ -311,7 +316,7 @@ mod tests {
         );
 
         let body = state.record_success_and_render(&snap);
-        assert!(body.ends_with('\n'));
+        assert!(body.ends_with("# EOF\n"));
         assert!(body.contains("# TYPE uwsgi_workers_total gauge\nuwsgi_workers_total 2\n"));
         assert!(body.contains("# TYPE uwsgi_workers_busy gauge\nuwsgi_workers_busy 1\n"));
         assert!(body.contains("# TYPE uwsgi_workers_idle gauge\nuwsgi_workers_idle 1\n"));
@@ -320,15 +325,16 @@ mod tests {
         ));
         assert!(body.contains("# TYPE uwsgi_listen_queue gauge\nuwsgi_listen_queue 3\n"));
         assert!(body.contains(
-            "# TYPE uwsgi_listen_queue_errors_total counter\nuwsgi_listen_queue_errors_total 7\n"
+            "# TYPE uwsgi_listen_queue_errors counter\nuwsgi_listen_queue_errors_total 7\n"
         ));
-        assert!(body.contains("# TYPE uwsgi_requests_total counter\nuwsgi_requests_total 200\n"));
+        assert!(body.contains("# TYPE uwsgi_requests counter\nuwsgi_requests_total 200\n"));
         assert!(body.contains("# TYPE uwsgi_draining gauge\nuwsgi_draining 0\n"));
         assert!(body
             .contains("# TYPE uwsgi_stats_scrape_success gauge\nuwsgi_stats_scrape_success 1\n"));
         assert!(body.contains(
-            "# TYPE uwsgi_stats_scrape_errors_total counter\nuwsgi_stats_scrape_errors_total 0\n"
+            "# TYPE uwsgi_stats_scrape_errors counter\nuwsgi_stats_scrape_errors_total 0\n"
         ));
+        assert!(!body.contains("_total_total"));
     }
 
     #[test]

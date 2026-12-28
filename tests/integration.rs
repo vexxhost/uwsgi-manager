@@ -455,11 +455,14 @@ async fn drain_mode_waits_for_quiet_and_creates_readiness_file() {
 
 fn parse_prometheus_samples(body: &str) -> std::collections::HashMap<String, f64> {
     let mut help_seen = std::collections::HashSet::new();
-    let mut type_seen = std::collections::HashSet::new();
+    let mut types = std::collections::HashMap::new();
     let mut samples = std::collections::HashMap::new();
+    let mut saw_eof = false;
 
     for line in body.lines() {
-        if let Some(rest) = line.strip_prefix("# HELP ") {
+        if line == "# EOF" {
+            saw_eof = true;
+        } else if let Some(rest) = line.strip_prefix("# HELP ") {
             let name = rest.split_whitespace().next().unwrap();
             help_seen.insert(name.to_owned());
         } else if let Some(rest) = line.strip_prefix("# TYPE ") {
@@ -470,7 +473,7 @@ fn parse_prometheus_samples(body: &str) -> std::collections::HashMap<String, f64
                 kind == "gauge" || kind == "counter",
                 "unexpected metric type {kind} for {name}"
             );
-            type_seen.insert(name.to_owned());
+            types.insert(name.to_owned(), kind.to_owned());
         } else if !line.is_empty() && !line.starts_with('#') {
             let mut parts = line.split_whitespace();
             let name = parts.next().unwrap();
@@ -479,12 +482,26 @@ fn parse_prometheus_samples(body: &str) -> std::collections::HashMap<String, f64
                 .parse()
                 .unwrap_or_else(|e| panic!("invalid float {raw_value:?} for {name}: {e}"));
             assert!(value.is_finite(), "non-finite value for {name}");
-            assert!(help_seen.contains(name), "missing # HELP for {name}");
-            assert!(type_seen.contains(name), "missing # TYPE for {name}");
+            let family = if types.contains_key(name) {
+                name
+            } else {
+                name.strip_suffix("_total").unwrap_or(name)
+            };
+            assert!(help_seen.contains(family), "missing # HELP for {name}");
+            let kind = types
+                .get(family)
+                .unwrap_or_else(|| panic!("missing # TYPE for {name}"));
+            if family != name {
+                assert_eq!(
+                    kind, "counter",
+                    "non-counter sample {name} used _total suffix"
+                );
+            }
             samples.insert(name.to_owned(), value);
         }
     }
 
+    assert!(saw_eof, "missing OpenMetrics # EOF terminator");
     samples
 }
 
@@ -570,10 +587,10 @@ async fn run_mode_exposes_prometheus_metrics_and_flips_draining_on_sigterm() {
         resp.headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok()),
-        Some("text/plain; version=0.0.4; charset=utf-8")
+        Some("application/openmetrics-text; version=1.0.0; charset=utf-8")
     );
     let body = resp.text().await.unwrap();
-    assert!(body.ends_with('\n'));
+    assert!(body.ends_with("# EOF\n"));
     let samples = parse_prometheus_samples(&body);
     assert_eq!(samples.get("uwsgi_workers_total"), Some(&2.0));
     assert_eq!(samples.get("uwsgi_workers_busy"), Some(&1.0));

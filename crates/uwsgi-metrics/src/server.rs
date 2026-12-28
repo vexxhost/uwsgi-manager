@@ -5,21 +5,30 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 use uwsgi_stats_client::Client;
 
-use crate::MetricsState;
+use crate::{MetricsState, CONTENT_TYPE_OPENMETRICS};
 
-const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
-const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const CONTENT_TYPE_PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+struct AppState {
+    metrics: Arc<MetricsState>,
+    stats_client: Client,
+    permits: Arc<Semaphore>,
+}
 
 /// Errors returned when starting the metrics HTTP server.
 #[derive(Debug, Error)]
@@ -34,7 +43,7 @@ pub enum Error {
     LocalAddr(#[source] std::io::Error),
 }
 
-/// Handle to a running Prometheus `/metrics` HTTP/1.1 server.
+/// Handle to a running `OpenMetrics` / Prometheus `/metrics` HTTP server backed by `axum`.
 #[derive(Debug)]
 pub struct Server {
     local_addr: SocketAddr,
@@ -44,7 +53,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// Bind `addr` and start serving Prometheus `/metrics` in a background Tokio task.
+    /// Bind `addr` and start serving `/metrics` via `axum::serve` in a background Tokio task.
     ///
     /// Each scrape queries `stats_client` on demand without blocking the drain loop.
     ///
@@ -60,10 +69,17 @@ impl Server {
         let state = Arc::new(MetricsState::new());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let app = Router::new()
+            .route("/metrics", get(metrics_handler))
+            .with_state(AppState {
+                metrics: Arc::clone(&state),
+                stats_client,
+                permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            });
+
         info!(addr = %local_addr, "started Prometheus /metrics exporter");
 
-        let task_state = Arc::clone(&state);
-        let task = tokio::spawn(accept_loop(listener, task_state, stats_client, shutdown_rx));
+        let task = tokio::spawn(run_server(listener, app, shutdown_rx));
 
         Ok(Self {
             local_addr,
@@ -90,13 +106,17 @@ impl Server {
         self.state.set_draining(draining);
     }
 
-    /// Signal the accept loop to stop accepting new connections and wait for it to exit.
+    /// Signal `axum::serve` to stop accepting new connections and exit cleanly.
     ///
-    /// In-flight scrape tasks run independently and do not block supervisor shutdown.
+    /// Bounds waiting on in-flight scrapes so a stalled stats socket cannot delay
+    /// supervisor exit after the supervised child terminates.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+        if let Some(mut task) = self.task.take() {
+            if timeout(SHUTDOWN_GRACE, &mut task).await.is_err() {
+                task.abort();
+                debug!("metrics server graceful shutdown timed out; aborted remaining scrapes");
+            }
         }
     }
 }
@@ -110,184 +130,50 @@ impl Drop for Server {
     }
 }
 
-async fn accept_loop(
-    listener: TcpListener,
-    state: Arc<MetricsState>,
-    stats_client: Client,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
-
-    loop {
-        tokio::select! {
-            changed = shutdown_rx.changed() => {
-                if changed.is_err() || *shutdown_rx.borrow() {
-                    break;
-                }
-            }
-            accepted = listener.accept() => {
-                let (stream, peer) = match accepted {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        warn!(error = %err, "metrics listener accept failed");
-                        continue;
-                    }
-                };
-
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    debug!(%peer, "dropping metrics connection: concurrency limit reached");
-                    tokio::spawn(async move {
-                        let _ = write_response(
-                            stream,
-                            "503 Service Unavailable",
-                            "text/plain; charset=utf-8",
-                            &[],
-                            b"busy\n",
-                            false,
-                        )
-                        .await;
-                    });
-                    continue;
-                };
-
-                let conn_state = Arc::clone(&state);
-                let conn_client = stats_client.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    handle_connection(stream, &conn_state, &conn_client).await;
-                });
-            }
-        }
+async fn run_server(listener: TcpListener, app: Router, mut shutdown_rx: watch::Receiver<bool>) {
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
+        })
+        .await;
+    if let Err(err) = result {
+        warn!(error = %err, "Prometheus /metrics server exited with error");
+    } else {
+        debug!("Prometheus /metrics listener stopped");
     }
-
-    debug!("Prometheus /metrics listener stopped");
 }
 
-async fn handle_connection(mut stream: TcpStream, state: &MetricsState, stats_client: &Client) {
-    let Ok(Ok(Some((method, path)))) = timeout(IO_TIMEOUT, read_request_line(&mut stream)).await
-    else {
-        return;
+async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let Ok(_permit) = Arc::clone(&state.permits).try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "busy\n".to_owned(),
+        );
     };
 
-    if path != "/metrics" {
-        let _ = write_response(
-            stream,
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            &[],
-            b"not found\n",
-            method != "HEAD",
-        )
-        .await;
-        return;
-    }
-
-    if method != "GET" && method != "HEAD" {
-        let _ = write_response(
-            stream,
-            "405 Method Not Allowed",
-            "text/plain; charset=utf-8",
-            &[("Allow", "GET, HEAD")],
-            b"method not allowed\n",
-            true,
-        )
-        .await;
-        return;
-    }
-
-    let body = match stats_client.fetch().await {
-        Ok(snapshot) => state.record_success_and_render(&snapshot),
+    let body = match state.stats_client.fetch().await {
+        Ok(snapshot) => state.metrics.record_success_and_render(&snapshot),
         Err(err) => {
             debug!(error = %err, "uWSGI stats scrape failed for /metrics");
-            state.record_error_and_render()
+            state.metrics.record_error_and_render()
         }
     };
 
-    let _ = write_response(
-        stream,
-        "200 OK",
-        CONTENT_TYPE_PROMETHEUS,
-        &[],
-        body.as_bytes(),
-        method == "GET",
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, CONTENT_TYPE_OPENMETRICS)],
+        body,
     )
-    .await;
-}
-
-async fn read_request_line(stream: &mut TcpStream) -> std::io::Result<Option<(String, String)>> {
-    let mut buf = Vec::with_capacity(512);
-    let mut chunk = [0u8; 512];
-
-    loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        let remaining = MAX_REQUEST_BYTES.saturating_sub(buf.len());
-        buf.extend_from_slice(&chunk[..n.min(remaining)]);
-        if contains_header_end(&buf) || buf.len() >= MAX_REQUEST_BYTES {
-            break;
-        }
-    }
-
-    let Some(line_end) = buf.windows(1).position(|w| w == b"\n") else {
-        return Ok(None);
-    };
-    let line = std::str::from_utf8(&buf[..line_end])
-        .ok()
-        .map(|s| s.trim_end_matches('\r'));
-    let Some(line) = line else {
-        return Ok(None);
-    };
-
-    let mut parts = line.split_whitespace();
-    let (Some(method), Some(target), Some(_version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return Ok(None);
-    };
-    let path = target.split('?').next().unwrap_or(target);
-    Ok(Some((method.to_owned(), path.to_owned())))
-}
-
-fn contains_header_end(buf: &[u8]) -> bool {
-    buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.windows(2).any(|w| w == b"\n\n")
-}
-
-async fn write_response(
-    mut stream: TcpStream,
-    status: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-    send_body: bool,
-) -> std::io::Result<()> {
-    let mut header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (name, value) in extra_headers {
-        header.push_str(name);
-        header.push_str(": ");
-        header.push_str(value);
-        header.push_str("\r\n");
-    }
-    header.push_str("\r\n");
-
-    timeout(IO_TIMEOUT, async {
-        stream.write_all(header.as_bytes()).await?;
-        if send_body {
-            stream.write_all(body).await?;
-        }
-        stream.flush().await
-    })
-    .await
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "metrics write timed out"))?
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
     use uwsgi_stats_client::Endpoint;
+
+    use super::*;
 
     async fn raw_http(addr: SocketAddr, request: &str) -> String {
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -319,29 +205,48 @@ mod tests {
             .unwrap();
         let addr = server.local_addr();
 
-        let get = raw_http(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        let get = raw_http(
+            addr,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(get.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(get.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"));
+        assert!(get.contains(
+            "content-type: application/openmetrics-text; version=1.0.0; charset=utf-8\r\n"
+        ));
         assert!(get.contains("uwsgi_worker_utilization_ratio 0.5\n"));
         assert!(get.contains("uwsgi_requests_total 15\n"));
+        assert!(get.ends_with("# EOF\n"));
 
         let query = raw_http(
             addr,
-            "GET /metrics?foo=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /metrics?foo=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(query.starts_with("HTTP/1.1 200 OK\r\n"));
 
-        let head = raw_http(addr, "HEAD /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        let head = raw_http(
+            addr,
+            "HEAD /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(head.ends_with("\r\n\r\n"));
 
-        let not_found = raw_http(addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        let not_found = raw_http(
+            addr,
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(not_found.starts_with("HTTP/1.1 404 Not Found\r\n"));
 
-        let not_allowed = raw_http(addr, "POST /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        let not_allowed = raw_http(
+            addr,
+            "POST /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
         assert!(not_allowed.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
-        assert!(not_allowed.contains("Allow: GET, HEAD\r\n"));
+        assert!(not_allowed.contains("allow: GET,HEAD\r\n"));
 
         server.shutdown().await;
         stats_task.abort();
