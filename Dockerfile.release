@@ -2,5 +2,5 @@
 FROM scratch
 ARG TARGETOS
 ARG TARGETARCH
-COPY dist/${TARGETOS}/${TARGETARCH}/uwsgi-shutdown-manager /uwsgi-shutdown-manager
-ENTRYPOINT ["/uwsgi-shutdown-manager"]
+COPY dist/${TARGETOS}/${TARGETARCH}/ /
+ENTRYPOINT ["/uwsgi-manager"]

@@ -30,7 +30,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
         with:
-          key: release-${{ matrix.arch }}
+          shared-key: musl-${{ matrix.arch }}
+          cache-on-failure: true
 
       - name: Install musl toolchain & target
         run: |
@@ -41,15 +42,17 @@ jobs:
       - name: Run tests & build static musl binary (${{ matrix.arch }})
         run: |
           cargo test --workspace --locked
-          cargo build --release --locked --target "${{ matrix.target }}" --bin uwsgi-shutdown-manager
-          bin="target/${{ matrix.target }}/release/uwsgi-shutdown-manager"
+          cargo build --release --locked --target "${{ matrix.target }}" --bin uwsgi-manager
+          bin="target/${{ matrix.target }}/release/uwsgi-manager"
+          ln -sf uwsgi-manager "target/${{ matrix.target }}/release/uwsgi-shutdown-manager"
           file "$bin"
           "$bin" --version
           mkdir -p dist
+          cp "$bin" "dist/uwsgi-manager-linux-${{ matrix.arch }}"
           cp "$bin" "dist/uwsgi-shutdown-manager-linux-${{ matrix.arch }}"
           tar -C "target/${{ matrix.target }}/release" -czf \
-            "dist/uwsgi-shutdown-manager-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" \
-            uwsgi-shutdown-manager
+            "dist/uwsgi-manager-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.tar.gz" \
+            uwsgi-manager uwsgi-shutdown-manager
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
@@ -81,12 +84,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd release-assets
-          sha256sum uwsgi-shutdown-manager* > SHA256SUMS
+          sha256sum uwsgi-* > SHA256SUMS
           cat SHA256SUMS
           gh release create "${GITHUB_REF_NAME}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes \
-            uwsgi-shutdown-manager* SHA256SUMS
+            uwsgi-* SHA256SUMS
 
   container-image:
     needs: [build-binaries]
@@ -108,11 +111,13 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Stage multi-arch binaries for scratch image
+      - name: Stage multi-arch binaries and compatibility symlink for scratch image
         run: |
           mkdir -p dist/linux/amd64 dist/linux/arm64
-          install -m 0755 release-assets/uwsgi-shutdown-manager-linux-amd64 dist/linux/amd64/uwsgi-shutdown-manager
-          install -m 0755 release-assets/uwsgi-shutdown-manager-linux-arm64 dist/linux/arm64/uwsgi-shutdown-manager
+          install -m 0755 release-assets/uwsgi-manager-linux-amd64 dist/linux/amd64/uwsgi-manager
+          ln -s /uwsgi-manager dist/linux/amd64/uwsgi-shutdown-manager
+          install -m 0755 release-assets/uwsgi-manager-linux-arm64 dist/linux/arm64/uwsgi-manager
+          ln -s /uwsgi-manager dist/linux/arm64/uwsgi-shutdown-manager
 
       - uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
 

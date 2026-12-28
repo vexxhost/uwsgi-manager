@@ -14,7 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener as AsyncTcpListener;
 use tokio::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_uwsgi-shutdown-manager");
+const BIN: &str = env!("CARGO_BIN_EXE_uwsgi-manager");
 
 /// Mock uWSGI server in Python stdlib that faithfully reproduces uWSGI's
 /// `uwsgi_shutdown_all_sockets()` behavior on SIGTERM (closes API listen socket

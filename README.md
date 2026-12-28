@@ -1,6 +1,8 @@
-# uwsgi-shutdown-manager
+# uwsgi-manager
 
-Closed-loop graceful shutdown manager and PID-1 supervisor for [uWSGI](https://uwsgi-docs.readthedocs.io/) on Kubernetes.
+Closed-loop graceful shutdown manager, PID-1 supervisor, and Prometheus / OpenMetrics exporter for [uWSGI](https://uwsgi-docs.readthedocs.io/) on Kubernetes.
+
+> **Rename note (`v0.3.0`):** Formerly `uwsgi-shutdown-manager`. Existing deployments remain fully compatible: the container image and release tarballs keep a `uwsgi-shutdown-manager -> uwsgi-manager` symlink, all CLI flags and metric names are unchanged, and legacy `UWSGI_SHUTDOWN_*` / `UWSGI_SHUTDOWN_MANAGER_*` environment variables continue to work.
 
 ## Why
 
@@ -8,7 +10,7 @@ When Kubernetes terminates a Pod (during HPA scale-down, rolling updates, or nod
 
 uWSGI's `gracefully_kill_them_all` immediately closes the shared listening socket (`uwsgi_shutdown_all_sockets()`) via the first idle worker as soon as `SIGTERM` arrives, dropping any queued or newly routed connections (`HTTP 502` on non-idempotent `POST`s and `ConnectionResetError` on internal ClusterIP traffic).
 
-`uwsgi-shutdown-manager` solves this **without a blind fixed `sleep`** by polling uWSGI's built-in JSON stats server (`http://127.0.0.1:1717`, `tcp://...`, or `unix://...`) until:
+`uwsgi-manager` solves this **without a blind fixed `sleep`** by polling uWSGI's built-in JSON stats server (`http://127.0.0.1:1717`, `tcp://...`, or `unix://...`) until:
 
 - `delta(requests) == 0`
 - `busy_workers == 0` (including threaded `cores[].in_request == 0`)
@@ -18,7 +20,7 @@ for a continuous quiet window (default `3s`), bounded by a hard `max-drain` cap 
 
 ## Workspace Layout
 
-The main `uwsgi-shutdown-manager` CLI lives at the repository root (`src/`, `tests/`), backed by focused library crates under `crates/` (`#![forbid(unsafe_code)]`, strict `clippy::pedantic` with zero `allow` overrides):
+The main `uwsgi-manager` CLI lives at the repository root (`src/`, `tests/`), backed by focused library crates under `crates/` (`#![forbid(unsafe_code)]`, strict `clippy::pedantic` with zero `allow` overrides):
 
 - **`crates/uwsgi-stats-protocol`** — Pure strongly-typed uWSGI JSON stats schema and parser (`serde` + `serde_json` only, zero networking dependencies).
 - **`crates/uwsgi-stats-client`** — Async client over HTTP (`reqwest`), raw TCP (`tokio::net::TcpStream`), and Unix sockets (`tokio::net::UnixStream`).
@@ -33,17 +35,21 @@ The main `uwsgi-shutdown-manager` CLI lives at the repository root (`src/`, `tes
 **From the multi-arch `FROM scratch` OCI image (`linux/amd64` + `linux/arm64`) inside a `Dockerfile`:**
 
 ```dockerfile
-COPY --from=ghcr.io/vexxhost/uwsgi-shutdown-manager:v0.2.0 \
-  /uwsgi-shutdown-manager /usr/local/bin/uwsgi-shutdown-manager
+COPY --from=ghcr.io/vexxhost/uwsgi-shutdown-manager:v0.3.0 \
+  /uwsgi-manager /usr/local/bin/uwsgi-manager
 ```
+
+(The scratch image also ships `/uwsgi-shutdown-manager -> /uwsgi-manager` for existing charts and images.)
 
 **Or download a static musl binary directly from GitHub Releases (`amd64` / `arm64`):**
 
 ```bash
-curl -fsSL https://github.com/vexxhost/uwsgi-shutdown-manager/releases/download/v0.2.0/uwsgi-shutdown-manager-linux-amd64 \
-  -o /usr/local/bin/uwsgi-shutdown-manager
-chmod +x /usr/local/bin/uwsgi-shutdown-manager
+curl -fsSL https://github.com/vexxhost/uwsgi-shutdown-manager/releases/download/v0.3.0/uwsgi-manager-linux-amd64 \
+  -o /usr/local/bin/uwsgi-manager
+chmod +x /usr/local/bin/uwsgi-manager
 ```
+
+Release tarballs include both `uwsgi-manager` and the `uwsgi-shutdown-manager -> uwsgi-manager` symlink, and raw `uwsgi-shutdown-manager-linux-{amd64,arm64}` assets are also published for backwards compatibility.
 
 ### Mode 1: PID-1 Supervisor (`run`) — No `preStop` Hook Needed
 
@@ -53,7 +59,7 @@ spec:
   containers:
     - name: nova-osapi
       command:
-        - uwsgi-shutdown-manager
+        - uwsgi-manager
         - run
         - --stats=http://127.0.0.1:1717
         - --quiet=3s
@@ -67,7 +73,7 @@ spec:
 
 ### Prometheus `/metrics` Exporter (Optional)
 
-In `run` mode, pass `--metrics-addr <host:port>` (or set `UWSGI_SHUTDOWN_MANAGER_METRICS_ADDR`) to expose an OpenMetrics / Prometheus `/metrics` endpoint (`application/openmetrics-text; version=1.0.0; charset=utf-8`) for autoscaling (`prometheus-adapter`, KEDA, or HPA). When unset, no listening socket or background task is created.
+In `run` mode, pass `--metrics-addr <host:port>` (or set `UWSGI_MANAGER_METRICS_ADDR`) to expose an OpenMetrics / Prometheus `/metrics` endpoint (`application/openmetrics-text; version=1.0.0; charset=utf-8`) for autoscaling (`prometheus-adapter`, KEDA, or HPA). When unset, no listening socket or background task is created.
 
 Each scrape queries the configured uWSGI stats endpoint independently with `--stats-timeout`, so a slow or stalled stats socket never delays `SIGTERM` draining. When a scrape fails, live saturation gauges are omitted so autoscalers never act on stale capacity values, while previously observed monotonic counters remain exported.
 
@@ -106,7 +112,7 @@ spec:
         preStop:
           exec:
             command:
-              - uwsgi-shutdown-manager
+              - uwsgi-manager
               - drain
               - --stats=http://127.0.0.1:1717
               - --quiet=3s
@@ -115,16 +121,18 @@ spec:
 
 ### Environment Variables
 
-All flags can also be configured via environment variables:
+Precedence is: **CLI flag > `UWSGI_MANAGER_*` > legacy `UWSGI_SHUTDOWN_*` / `UWSGI_SHUTDOWN_MANAGER_*` > default**.
 
-- `UWSGI_SHUTDOWN_STATS` (default: `http://127.0.0.1:1717`; also supports `tcp://host:port` and `unix:///path/to.sock`)
-- `UWSGI_SHUTDOWN_QUIET` (default: `3s`)
-- `UWSGI_SHUTDOWN_MAX_DRAIN` (default: `20s`)
-- `UWSGI_SHUTDOWN_POLL_INTERVAL` (default: `250ms`)
-- `UWSGI_SHUTDOWN_STATS_TIMEOUT` (default: `1s`)
-- `UWSGI_SHUTDOWN_READINESS_DISABLE_FILE` (optional, e.g. `/tmp/healthcheck_disable`)
-- `UWSGI_SHUTDOWN_MANAGER_METRICS_ADDR` (optional, `run` mode only; disabled when unset, e.g. `0.0.0.0:9102`)
-- `UWSGI_SHUTDOWN_LOG_LEVEL` (default: `info`)
+| Flag | Primary env var | Legacy alias | Default |
+| --- | --- | --- | --- |
+| `--stats` | `UWSGI_MANAGER_STATS` | `UWSGI_SHUTDOWN_STATS` | `http://127.0.0.1:1717` |
+| `--quiet` | `UWSGI_MANAGER_QUIET` | `UWSGI_SHUTDOWN_QUIET` | `3s` |
+| `--max-drain` | `UWSGI_MANAGER_MAX_DRAIN` | `UWSGI_SHUTDOWN_MAX_DRAIN` | `20s` |
+| `--poll-interval` | `UWSGI_MANAGER_POLL_INTERVAL` | `UWSGI_SHUTDOWN_POLL_INTERVAL` | `250ms` |
+| `--stats-timeout` | `UWSGI_MANAGER_STATS_TIMEOUT` | `UWSGI_SHUTDOWN_STATS_TIMEOUT` | `1s` |
+| `--readiness-disable-file` | `UWSGI_MANAGER_READINESS_DISABLE_FILE` | `UWSGI_SHUTDOWN_READINESS_DISABLE_FILE` | unset |
+| `--metrics-addr` (`run` only) | `UWSGI_MANAGER_METRICS_ADDR` | `UWSGI_SHUTDOWN_MANAGER_METRICS_ADDR` | unset |
+| `--log-level` | `UWSGI_MANAGER_LOG_LEVEL` | `UWSGI_SHUTDOWN_LOG_LEVEL` | `info` |
 
 ## Development
 
@@ -132,8 +140,12 @@ All flags can also be configured via environment variables:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release --target x86_64-unknown-linux-musl --bin uwsgi-shutdown-manager
+cargo build --release --target x86_64-unknown-linux-musl --bin uwsgi-manager
 ```
+
+### End-to-End OpenStack Keystone Integration Test
+
+CI runs `tests/keystone_e2e.sh` against the static `amd64` musl binary supervising a real **OpenStack Keystone `2025.2`** API (`ghcr.io/vexxhost/keystone:2025.2`, SQLite + Fernet tokens, 2 uWSGI workers). It verifies real `GET /v3`, `POST /v3/auth/tokens`, and `GET /v3/projects` requests, validates OpenMetrics output and `uwsgi_requests_total` increments, confirms `uwsgi_draining` flips to `1` during `SIGTERM` with zero dropped tail requests, and repeats the flow through the `uwsgi-shutdown-manager` symlink using legacy environment variables.
 
 ## License
 

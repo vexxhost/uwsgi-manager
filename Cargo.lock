@@ -1111,7 +1111,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uwsgi-drain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror",
  "tokio",
@@ -1121,21 +1121,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "uwsgi-metrics"
-version = "0.2.0"
-dependencies = [
- "axum",
- "prometheus-client",
- "thiserror",
- "tokio",
- "tracing",
- "uwsgi-stats-client",
- "uwsgi-stats-protocol",
-]
-
-[[package]]
-name = "uwsgi-shutdown-manager"
-version = "0.2.0"
+name = "uwsgi-manager"
+version = "0.3.0"
 dependencies = [
  "clap",
  "humantime",
@@ -1150,8 +1137,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "uwsgi-metrics"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "prometheus-client",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uwsgi-stats-client",
+ "uwsgi-stats-protocol",
+]
+
+[[package]]
 name = "uwsgi-stats-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1163,7 +1163,7 @@ dependencies = [
 
 [[package]]
 name = "uwsgi-stats-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "uwsgi-supervisor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nix",
  "thiserror",

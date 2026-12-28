@@ -5,8 +5,11 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY crates ./crates
-RUN cargo build --release --locked --bin uwsgi-shutdown-manager
+RUN cargo build --release --locked --bin uwsgi-manager \
+    && mkdir -p /out \
+    && install -m 0755 target/release/uwsgi-manager /out/uwsgi-manager \
+    && ln -s /uwsgi-manager /out/uwsgi-shutdown-manager
 
 FROM scratch
-COPY --from=builder /src/target/release/uwsgi-shutdown-manager /uwsgi-shutdown-manager
-ENTRYPOINT ["/uwsgi-shutdown-manager"]
+COPY --from=builder /out/ /
+ENTRYPOINT ["/uwsgi-manager"]
