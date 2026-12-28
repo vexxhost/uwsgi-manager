@@ -1,6 +1,8 @@
 // Copyright (c) 2026 VEXXHOST, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+mod keystone;
+
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener as AsyncTcpListener;
 use tokio::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_uwsgi-shutdown-manager");
+const BIN: &str = env!("CARGO_BIN_EXE_uwsgi-manager");
 
 /// Mock uWSGI server in Python stdlib that faithfully reproduces uWSGI's
 /// `uwsgi_shutdown_all_sockets()` behavior on SIGTERM (closes API listen socket
@@ -453,7 +455,7 @@ async fn drain_mode_waits_for_quiet_and_creates_readiness_file() {
     let _ = std::fs::remove_file(&disable_file);
 }
 
-fn parse_prometheus_samples(body: &str) -> std::collections::HashMap<String, f64> {
+pub(crate) fn parse_prometheus_samples(body: &str) -> std::collections::HashMap<String, f64> {
     let mut help_seen = std::collections::HashSet::new();
     let mut types = std::collections::HashMap::new();
     let mut samples = std::collections::HashMap::new();

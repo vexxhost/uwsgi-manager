@@ -44,7 +44,8 @@ jobs:
       - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
         with:
-          key: musl-${{ matrix.arch }}
+          shared-key: musl-${{ matrix.arch }}
+          cache-on-failure: true
       - name: Install musl toolchain & target
         run: |
           sudo apt-get update -qq
@@ -52,6 +53,47 @@ jobs:
           rustup target add "${{ matrix.target }}"
       - name: Build static musl binary (${{ matrix.arch }})
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" --bin uwsgi-shutdown-manager
-          ls -lh "target/${{ matrix.target }}/release/uwsgi-shutdown-manager"
+          cargo build --release --locked --target "${{ matrix.target }}" --bin uwsgi-manager
+          ln -sf uwsgi-manager "target/${{ matrix.target }}/release/uwsgi-shutdown-manager"
+          ls -lh "target/${{ matrix.target }}/release/uwsgi-manager" \
+            "target/${{ matrix.target }}/release/uwsgi-shutdown-manager"
+          "target/${{ matrix.target }}/release/uwsgi-manager" --version
           "target/${{ matrix.target }}/release/uwsgi-shutdown-manager" --version
+      - name: Upload amd64 static binary for integration tests
+        if: matrix.arch == 'amd64'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: musl-amd64
+          path: target/x86_64-unknown-linux-musl/release/uwsgi-manager
+          retention-days: 1
+          if-no-files-found: error
+
+  integration-test:
+    needs: [musl-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@8d3c67de8e2fe68ef647c8db1e6a09f647780f40 # v2.19.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: musl-amd64
+          path: dist
+
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          shared-key: integration-test
+          cache-on-failure: true
+
+      - name: Pull OpenStack Keystone 2025.2 image
+        run: docker pull ghcr.io/vexxhost/keystone:2025.2
+
+      - name: Run Keystone + uWSGI end-to-end integration test
+        env:
+          UWSGI_MANAGER_BIN: ${{ github.workspace }}/dist/uwsgi-manager
+        run: cargo test --locked --test integration -- --ignored --nocapture

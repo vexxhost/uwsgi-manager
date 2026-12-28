@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"
@@ -46,8 +46,8 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
 [package]
-name = "uwsgi-shutdown-manager"
-description = "Closed-loop Kubernetes graceful shutdown manager and PID-1 supervisor for uWSGI"
+name = "uwsgi-manager"
+description = "Closed-loop Kubernetes graceful shutdown manager, PID-1 supervisor, and Prometheus exporter for uWSGI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -56,7 +56,7 @@ repository.workspace = true
 authors.workspace = true
 
 [[bin]]
-name = "uwsgi-shutdown-manager"
+name = "uwsgi-manager"
 path = "src/main.rs"
 
 [dependencies]
@@ -70,8 +70,11 @@ uwsgi-stats-client = { workspace = true }
 uwsgi-supervisor = { workspace = true }
 
 [dev-dependencies]
+bollard = "0.17"
 nix = { workspace = true }
 reqwest = { workspace = true }
+serde_json = { workspace = true }
+testcontainers = "=0.23.1"
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
