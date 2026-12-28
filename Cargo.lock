@@ -2678,6 +2678,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 name = "uwsgi-drain"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "thiserror",
  "tokio",
  "tracing",
@@ -2709,6 +2710,8 @@ name = "uwsgi-metrics"
 version = "0.3.0"
 dependencies = [
  "axum",
+ "hyper",
+ "hyper-util",
  "prometheus-client",
  "thiserror",
  "tokio",
