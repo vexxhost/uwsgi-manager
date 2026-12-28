@@ -418,6 +418,8 @@ async fn run_keystone_e2e(mode: Mode) {
     let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
     let http = reqwest::Client::builder()
         .no_proxy()
+        // uWSGI closes connections without keep-alive; avoid reusing stale pooled sockets.
+        .pool_max_idle_per_host(0)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
