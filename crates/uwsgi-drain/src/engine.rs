@@ -198,12 +198,12 @@ pub async fn drain<S: StatsSource>(source: &mut S, config: &DrainConfig) -> Resu
 }
 
 async fn touch_readiness_disable_file(path: &Path) {
-    match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .await
-    {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+
+    match opts.open(path).await {
         Ok(_) => info!(path = %path.display(), "created readiness disable file"),
         Err(err) => warn!(
             path = %path.display(),
@@ -394,5 +394,38 @@ mod tests {
         assert_eq!(out.reason, Reason::Drained);
         assert!(disable_path.exists());
         let _ = std::fs::remove_file(&disable_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn refuses_symlink_readiness_disable_file() {
+        let base = std::env::temp_dir().join(format!("uwsgi-drain-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let dangling_target = base.join("should-not-exist");
+        let dangling_link = base.join("dangling-link");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+
+        touch_readiness_disable_file(&dangling_link).await;
+        assert!(!dangling_target.exists());
+
+        let existing_target = base.join("existing");
+        std::fs::write(&existing_target, b"orig").unwrap();
+        let existing_link = base.join("existing-link");
+        std::os::unix::fs::symlink(&existing_target, &existing_link).unwrap();
+
+        let cfg = DrainConfig {
+            quiet_period: Duration::ZERO,
+            max_drain: Duration::from_secs(1),
+            poll_interval: Duration::from_millis(100),
+            readiness_disable_file: Some(existing_link),
+        };
+        let mut src = ScriptedSource::new(vec![], snap(0, false, 0));
+        let out = drain(&mut src, &cfg).await.unwrap();
+        assert_eq!(out.reason, Reason::Drained);
+        assert_eq!(std::fs::read(&existing_target).unwrap(), b"orig");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
