@@ -70,8 +70,11 @@ uwsgi-stats-client = { workspace = true }
 uwsgi-supervisor = { workspace = true }
 
 [dev-dependencies]
+bollard = "0.17"
 nix = { workspace = true }
 reqwest = { workspace = true }
+serde_json = { workspace = true }
+testcontainers = "=0.23.1"
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

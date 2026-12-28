@@ -85,8 +85,15 @@ jobs:
           name: musl-amd64
           path: dist
 
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          shared-key: integration-test
+          cache-on-failure: true
+
       - name: Pull OpenStack Keystone 2025.2 image
         run: docker pull ghcr.io/vexxhost/keystone:2025.2
 
       - name: Run Keystone + uWSGI end-to-end integration test
-        run: bash tests/keystone_e2e.sh "${PWD}/dist/uwsgi-manager"
+        env:
+          UWSGI_MANAGER_BIN: ${{ github.workspace }}/dist/uwsgi-manager
+        run: cargo test --locked --test integration -- --ignored --nocapture

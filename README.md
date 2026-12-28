@@ -145,7 +145,7 @@ cargo build --release --target x86_64-unknown-linux-musl --bin uwsgi-manager
 
 ### End-to-End OpenStack Keystone Integration Test
 
-CI runs `tests/keystone_e2e.sh` against the static `amd64` musl binary supervising a real **OpenStack Keystone `2025.2`** API (`ghcr.io/vexxhost/keystone:2025.2`, SQLite + Fernet tokens, 2 uWSGI workers). It verifies real `GET /v3`, `POST /v3/auth/tokens`, and `GET /v3/projects` requests, validates OpenMetrics output and `uwsgi_requests_total` increments, confirms `uwsgi_draining` flips to `1` during `SIGTERM` with zero dropped tail requests, and repeats the flow through the `uwsgi-shutdown-manager` symlink using legacy environment variables.
+CI runs the ignored `testcontainers`-based tests in `tests/integration/keystone.rs` (`cargo test --test integration -- --ignored --nocapture`) against the static `amd64` musl binary supervising a real **OpenStack Keystone `2025.2`** API (`ghcr.io/vexxhost/keystone:2025.2`, SQLite + Fernet tokens, 2 uWSGI workers). They verify real `GET /v3`, `POST /v3/auth/tokens`, and `GET /v3/projects` requests, validate OpenMetrics output and `uwsgi_requests_total` increments, confirm `uwsgi_draining` flips to `1` during `SIGTERM` with zero dropped tail requests, and repeat the flow through the `uwsgi-shutdown-manager` symlink using legacy environment variables.
 
 ## License
 
