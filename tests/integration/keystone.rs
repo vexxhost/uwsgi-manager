@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bollard::container::KillContainerOptions;
+use bollard::query_parameters::KillContainerOptions;
 use bollard::Docker;
 use serde_json::json;
 use testcontainers::core::{AccessMode, ContainerPort, ExecCommand, Mount, WaitFor};
@@ -362,7 +362,9 @@ async fn drain_on_sigterm(
     docker
         .kill_container(
             container.id(),
-            Some(KillContainerOptions { signal: "SIGTERM" }),
+            Some(KillContainerOptions {
+                signal: "SIGTERM".to_owned(),
+            }),
         )
         .await
         .unwrap();
@@ -788,7 +790,9 @@ async fn keystone_soak_load_respawn_and_drain() {
     docker
         .kill_container(
             container.id(),
-            Some(KillContainerOptions { signal: "SIGTERM" }),
+            Some(KillContainerOptions {
+                signal: "SIGTERM".to_owned(),
+            }),
         )
         .await
         .unwrap();
